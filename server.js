@@ -170,6 +170,8 @@ const adminRoutes = require('./routes/admin');
 const visitRoutes = require('./routes/visits');
 const { router: deliveryRoutes } = require('./routes/delivery');
 const paymentRoutes = require('./routes/payment');
+const shiprocketRoutes = require('./routes/shiprocket');
+const shiprocketSync = require('./services/shiprocket-sync');
 
 const app = express();
 
@@ -287,6 +289,7 @@ app.use('/api/content', contentRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/visits', visitRoutes);
 app.use('/api/delivery-settings', deliveryRoutes);
+app.use('/api/shiprocket', shiprocketRoutes);
 app.use('/api', paymentRoutes);
 app.use('/api/payment', paymentRoutes);
 
@@ -317,6 +320,7 @@ async function startServer() {
       console.log(
         `[Express Backend] Izha Blooms API running on port ${PORT}`
       );
+      shiprocketSync.startFallbackPoller();
     });
 
     // Keep event loop alive

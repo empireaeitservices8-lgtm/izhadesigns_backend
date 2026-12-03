@@ -6,6 +6,7 @@ const { optionalAuth, authenticate, requireAdmin } = require('../middleware/auth
 const productsRoute = require('./products');
 const { calculateDeliveryFee, DEFAULT_DELIVERY_SETTINGS } = require('./delivery');
 const emailService = require('../services/email');
+const shiprocketService = require('../services/shiprocket');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'izha-blooms-secret-key-2026-production';
 
@@ -53,6 +54,10 @@ function formatOrder(row) {
     paymentMethod: row.payment_method,
     paymentStatus: row.payment_status,
     trackingNumber: row.tracking_number,
+    shiprocketOrderId: row.shiprocket_order_id || null,
+    shiprocketShipmentId: row.shiprocket_shipment_id || null,
+    courierName: row.courier_name || null,
+    trackingUrl: row.tracking_url || null,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : (row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString()),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : (row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()),
   };
@@ -114,6 +119,10 @@ function formatGuestTrackOrder(row) {
     paymentMethod: row.payment_method || 'COD',
     paymentStatus: row.payment_status || 'Pending',
     trackingNumber: row.tracking_number || null,
+    shiprocketOrderId: row.shiprocket_order_id || null,
+    shiprocketShipmentId: row.shiprocket_shipment_id || null,
+    courierName: row.courier_name || null,
+    trackingUrl: row.tracking_url || null,
   };
 }
 
@@ -613,6 +622,35 @@ router.post('/', optionalAuth, async (req, res) => {
       await emailService.sendAdminNewOrderNotification(placedOrder);
     } catch (emailErr) {
       console.error('[EmailService] Admin new order notification error:', emailErr);
+    }
+
+    // Optional automatic Shiprocket order push (non-blocking when SHIPROCKET_AUTO_CREATE=true)
+    const srCfg = shiprocketService.getConfig();
+    if (srCfg.autoCreate && shiprocketService.isConfigured()) {
+      shiprocketService
+        .createAdhocOrder(placedOrder)
+        .then(async (sr) => {
+          if (sr.shiprocketOrderId || sr.shiprocketShipmentId) {
+            await pool.execute(
+              `UPDATE orders
+               SET shiprocket_order_id = ?,
+                   shiprocket_shipment_id = ?,
+                   tracking_number = COALESCE(?, tracking_number),
+                   courier_name = COALESCE(?, courier_name)
+               WHERE id = ?`,
+              [
+                sr.shiprocketOrderId,
+                sr.shiprocketShipmentId,
+                sr.awbCode || null,
+                sr.courierName || null,
+                orderId,
+              ]
+            );
+          }
+        })
+        .catch((srErr) => {
+          console.error('[Shiprocket] Auto-create order failed:', srErr.message);
+        });
     }
 
     res.status(201).json({

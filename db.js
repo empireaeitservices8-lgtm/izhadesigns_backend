@@ -163,6 +163,67 @@ async function initDB() {
     try {
       await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS coupon_discount DECIMAL(10,2) DEFAULT 0`);
     } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_order_id VARCHAR(64) DEFAULT NULL`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_shipment_id VARCHAR(64) DEFAULT NULL`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS courier_name VARCHAR(128) DEFAULT NULL`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_url TEXT DEFAULT NULL`);
+    } catch (_) {}
+
+    // 4b. Shipments table (Shiprocket shipment tracking state)
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS shipments (
+        id VARCHAR(64) PRIMARY KEY,
+        order_id VARCHAR(64) NOT NULL UNIQUE,
+        order_number VARCHAR(64) NOT NULL,
+        shiprocket_order_id VARCHAR(64) DEFAULT NULL,
+        shiprocket_shipment_id VARCHAR(64) DEFAULT NULL,
+        awb_code VARCHAR(128) DEFAULT NULL,
+        courier_name VARCHAR(128) DEFAULT NULL,
+        tracking_url TEXT DEFAULT NULL,
+        current_status VARCHAR(128) DEFAULT 'NEW',
+        current_status_id INT DEFAULT NULL,
+        mapped_order_status VARCHAR(64) DEFAULT NULL,
+        etd VARCHAR(64) DEFAULT NULL,
+        last_event_hash VARCHAR(64) DEFAULT NULL,
+        last_webhook_at TIMESTAMP NULL DEFAULT NULL,
+        last_polled_at TIMESTAMP NULL DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_shipments_awb (awb_code),
+        INDEX idx_shipments_sr_order (shiprocket_order_id),
+        INDEX idx_shipments_sr_shipment (shiprocket_shipment_id),
+        INDEX idx_shipments_order_num (order_number)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
+    // 4c. Shipment Tracking History table (idempotent event log via UNIQUE event_hash)
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS shipment_tracking_history (
+        id VARCHAR(64) PRIMARY KEY,
+        shipment_id VARCHAR(64) NOT NULL,
+        order_id VARCHAR(64) NOT NULL,
+        awb_code VARCHAR(128) DEFAULT NULL,
+        event_hash VARCHAR(64) NOT NULL UNIQUE,
+        source VARCHAR(32) DEFAULT 'webhook',
+        sr_status VARCHAR(128) NOT NULL,
+        sr_status_id INT DEFAULT NULL,
+        mapped_status VARCHAR(64) DEFAULT NULL,
+        activity TEXT DEFAULT NULL,
+        location VARCHAR(255) DEFAULT NULL,
+        event_timestamp VARCHAR(64) DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_sth_order (order_id),
+        INDEX idx_sth_shipment (shipment_id),
+        INDEX idx_sth_awb (awb_code)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
 
     // 5. Coupons table
     await connection.execute(`
