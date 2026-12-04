@@ -23,6 +23,7 @@ router.get('/pages/all', async (req, res) => {
 
 // GET /api/content/:key
 router.get('/:key', async (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
     const [rows] = await pool.execute('SELECT data, updated_at FROM site_settings WHERE key_name = ?', [req.params.key]);
     if (rows.length === 0) {
