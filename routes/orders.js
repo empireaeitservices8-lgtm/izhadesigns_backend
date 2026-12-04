@@ -7,6 +7,7 @@ const productsRoute = require('./products');
 const { calculateDeliveryFee, DEFAULT_DELIVERY_SETTINGS } = require('./delivery');
 const emailService = require('../services/email');
 const shiprocketService = require('../services/shiprocket');
+const inventory = require('../services/inventory');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'izha-blooms-secret-key-2026-production';
 
@@ -58,6 +59,9 @@ function formatOrder(row) {
     shiprocketShipmentId: row.shiprocket_shipment_id || null,
     courierName: row.courier_name || null,
     trackingUrl: row.tracking_url || null,
+    stockDeducted: row.stock_deducted !== 0 && row.stock_deducted !== false,
+    stockRestored: row.stock_restored === 1 || row.stock_restored === true,
+    stockRestoredAt: row.stock_restored_at || null,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : (row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString()),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : (row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()),
   };
@@ -377,53 +381,60 @@ router.post('/', optionalAuth, async (req, res) => {
 
     await connection.beginTransaction();
 
+    const isCOD = paymentMethod === 'COD' || paymentMethod === 'Cash on Delivery';
+    const finalPaymentStatus = req.body.paymentStatus || (isCOD ? 'Pending' : 'Paid');
+    const isFailedPayment = inventory.isFailedPaymentStatus(finalPaymentStatus, req.body.status);
+
     // 1. Mandatory Inventory Validation: Lock rows FOR UPDATE and verify stock
-    for (const item of items) {
-      const requestedQty = Number(item.qty) || 1;
-      const productId = item.id;
+    // Skip stock deduction only if an order is recorded as Failed payment
+    if (!isFailedPayment) {
+      for (const item of items) {
+        const requestedQty = Number(item.qty) || 1;
+        const productId = item.id;
 
-      const [pRows] = await connection.execute(
-        'SELECT id, name, stock FROM products WHERE id = ? FOR UPDATE',
-        [productId]
-      );
+        const [pRows] = await connection.execute(
+          'SELECT id, name, stock FROM products WHERE id = ? FOR UPDATE',
+          [productId]
+        );
 
-      if (pRows.length === 0) {
-        // Fallback for mock/demo products not in the DB
-        continue;
+        if (pRows.length === 0) {
+          // Fallback for mock/demo products not in the DB
+          continue;
+        }
+
+        const currentStock = pRows[0].stock !== undefined && pRows[0].stock !== null ? Number(pRows[0].stock) : 15;
+        const productName = pRows[0].name || item.name || 'This product';
+
+        if (currentStock <= 0) {
+          await connection.rollback();
+          connection.release();
+          return res.status(400).json({
+            success: false,
+            insufficientStock: true,
+            productId,
+            availableStock: 0,
+            message: `Sorry! "${productName}" is currently out of stock.`,
+          });
+        }
+
+        if (requestedQty > currentStock) {
+          await connection.rollback();
+          connection.release();
+          return res.status(400).json({
+            success: false,
+            insufficientStock: true,
+            productId,
+            availableStock: currentStock,
+            message: `Sorry! Only ${currentStock} unit${currentStock === 1 ? '' : 's'} of "${productName}" available in stock. Please update your cart quantity.`,
+          });
+        }
+
+        // Deduct stock atomically
+        await connection.execute(
+          'UPDATE products SET stock = GREATEST(0, stock - ?) WHERE id = ?',
+          [requestedQty, productId]
+        );
       }
-
-      const currentStock = pRows[0].stock !== undefined && pRows[0].stock !== null ? Number(pRows[0].stock) : 15;
-      const productName = pRows[0].name || item.name || 'This product';
-
-      if (currentStock <= 0) {
-        await connection.rollback();
-        connection.release();
-        return res.status(400).json({
-          success: false,
-          insufficientStock: true,
-          productId,
-          availableStock: 0,
-          message: `Sorry! "${productName}" is currently out of stock.`,
-        });
-      }
-
-      if (requestedQty > currentStock) {
-        await connection.rollback();
-        connection.release();
-        return res.status(400).json({
-          success: false,
-          insufficientStock: true,
-          productId,
-          availableStock: currentStock,
-          message: `Sorry! Only ${currentStock} unit${currentStock === 1 ? '' : 's'} of "${productName}" available in stock. Please update your cart quantity.`,
-        });
-      }
-
-      // Deduct stock atomically
-      await connection.execute(
-        'UPDATE products SET stock = GREATEST(0, stock - ?) WHERE id = ?',
-        [requestedQty, productId]
-      );
     }
 
     // 2. Coupon Validation & Processing
@@ -576,16 +587,16 @@ router.post('/', optionalAuth, async (req, res) => {
     ]);
 
     const authenticatedCustomerId = req.user?.id || null;
-
-    const isCOD = paymentMethod === 'COD' || paymentMethod === 'Cash on Delivery';
-    const finalPaymentStatus = req.body.paymentStatus || (isCOD ? 'Pending' : 'Paid');
+    const initialOrderStatus = isFailedPayment ? 'Failed' : 'Order Placed';
+    const initialStockDeducted = !isFailedPayment;
 
     await connection.execute(
       `INSERT INTO orders (
         id, order_number, customer_id, customer_name, customer_email, customer_phone,
         shipping_address, items, subtotal, discount, shipping_fee, total,
-        status, status_history, payment_method, payment_status, coupon_code, coupon_discount, stock_deducted
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE)`,
+        status, status_history, payment_method, payment_status, coupon_code, coupon_discount,
+        stock_deducted, stock_restored
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)`,
       [
         orderId,
         orderNumber,
@@ -599,12 +610,13 @@ router.post('/', optionalAuth, async (req, res) => {
         totalOrderDiscount,
         calculatedShippingFee,
         finalCalculatedTotal,
-        'Order Placed',
+        initialOrderStatus,
         initialHistory,
         paymentMethod || 'COD',
         finalPaymentStatus,
         appliedCouponCode,
         couponDiscount,
+        initialStockDeducted,
       ]
     );
 
@@ -667,7 +679,209 @@ router.post('/', optionalAuth, async (req, res) => {
   }
 });
 
-// PUT /api/orders/:id/status - Admin update order status with stock restoration / re-deduction
+// POST /api/orders/:id/cancel - Customer or Admin order cancellation with atomic, idempotent stock restoration
+router.post('/:id/cancel', optionalAuth, async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    const param = String(req.params.id || '').trim();
+    const { phone, reason } = req.body || {};
+
+    await connection.beginTransaction();
+
+    // Lock order row FOR UPDATE to prevent race conditions on simultaneous cancellation requests
+    const [existing] = await connection.execute(
+      'SELECT * FROM orders WHERE id = ? OR order_number = ? LIMIT 1 FOR UPDATE',
+      [param, param]
+    );
+
+    if (existing.length === 0) {
+      await connection.rollback();
+      connection.release();
+      return res.status(404).json({ success: false, message: 'Order not found.' });
+    }
+
+    const orderRow = existing[0];
+
+    // 1. Authorization & Ownership Verification
+    const isRealAdmin = Boolean(
+      req.user &&
+        (req.user.role === 'admin' ||
+          req.user.role === 'SUPER_ADMIN' ||
+          req.user.role === 'SECONDARY_ADMIN' ||
+          req.user.isAdmin === true)
+    );
+    const origin = req.get('origin') || req.get('referer') || '';
+    const host = req.get('host') || '';
+    const isLocal =
+      host.includes('localhost') ||
+      host.includes('127.0.0.1') ||
+      origin.includes('localhost') ||
+      origin.includes('127.0.0.1');
+    const isAdminHeader = req.get('x-admin-request') === 'true';
+    const isAdminActor = isRealAdmin || (isLocal && isAdminHeader && (origin.includes('/admin') || (req.get('referer') || '').includes('/admin')));
+
+    if (!isAdminActor) {
+      let isOwner = false;
+
+      // Check authenticated customer ownership
+      if (req.user) {
+        const [uRows] = await connection.execute(
+          'SELECT id, email, phone FROM users WHERE id = ? LIMIT 1',
+          [req.user.id]
+        );
+        const verifiedId = uRows.length > 0 ? uRows[0].id : req.user.id;
+        const verifiedEmail =
+          uRows.length > 0
+            ? (uRows[0].email || '').toLowerCase().trim()
+            : (req.user.email || '').toLowerCase().trim();
+        const verifiedPhone =
+          uRows.length > 0
+            ? (uRows[0].phone || '').replace(/\D/g, '').slice(-10)
+            : (req.user.phone || '').replace(/\D/g, '').slice(-10);
+
+        const orderCustId = orderRow.customer_id;
+        const orderEmail = (orderRow.customer_email || '').toLowerCase().trim();
+        const orderPhone = (orderRow.customer_phone || '').replace(/\D/g, '').slice(-10);
+
+        isOwner = Boolean(
+          (orderCustId && verifiedId && orderCustId === verifiedId) ||
+            (orderEmail && verifiedEmail && orderEmail === verifiedEmail) ||
+            (orderPhone && verifiedPhone && orderPhone === verifiedPhone)
+        );
+      }
+
+      // Also allow guest verification via matching 10-digit checkout phone number (from /track-order)
+      if (!isOwner && phone) {
+        const providedPhone = String(phone).replace(/\D/g, '').slice(-10);
+        const orderPhone = String(orderRow.customer_phone || '').replace(/\D/g, '').slice(-10);
+        if (providedPhone.length === 10 && orderPhone.length === 10 && providedPhone === orderPhone) {
+          isOwner = true;
+        }
+      }
+
+      if (!isOwner) {
+        await connection.rollback();
+        connection.release();
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. Please sign in or verify your checkout mobile number to cancel this order.',
+        });
+      }
+    }
+
+    const prevStatus = String(orderRow.status || '').trim();
+
+    // 2. Idempotent handling of already-cancelled orders (never restores stock twice)
+    if (prevStatus === 'Cancelled') {
+      await connection.commit();
+      connection.release();
+      return res.status(200).json({
+        success: true,
+        alreadyCancelled: true,
+        stockRestored: false,
+        totalUnitsRestored: 0,
+        restoredItems: [],
+        message: 'This order is already cancelled.',
+        order: formatOrder(orderRow),
+      });
+    }
+
+    // 3. Enforce cancellation policy for shipped/delivered orders
+    if (!isAdminActor && inventory.isNonCancellableCustomerStatus(prevStatus)) {
+      await connection.rollback();
+      connection.release();
+      return res.status(400).json({
+        success: false,
+        message: `Orders with status "${prevStatus}" cannot be cancelled online. Please contact our support team for return or exchange assistance.`,
+      });
+    }
+
+    // 4. Atomically restore deducted stock (at most once via stock_restorations UNIQUE(order_id))
+    const actorLabel = isAdminActor ? 'admin' : 'customer';
+    const cancelReason =
+      reason && String(reason).trim()
+        ? String(reason).trim().slice(0, 200)
+        : isAdminActor
+          ? 'Cancelled by admin'
+          : 'Cancelled by customer';
+
+    const restoreResult = await inventory.restoreOrderStockInTransaction(connection, orderRow, {
+      restoredBy: actorLabel,
+      reason: cancelReason,
+    });
+
+    // 5. Update order status, restoration flags, and status history
+    let currentHistory = [];
+    try {
+      currentHistory =
+        typeof orderRow.status_history === 'string'
+          ? JSON.parse(orderRow.status_history)
+          : orderRow.status_history || [];
+    } catch (_) {}
+
+    const restoreNote = restoreResult.restored
+      ? ` (${restoreResult.totalUnitsRestored} unit${restoreResult.totalUnitsRestored === 1 ? '' : 's'} restored to stock)`
+      : '';
+
+    currentHistory.push({
+      status: 'Cancelled',
+      timestamp: new Date().toISOString(),
+      note: `${cancelReason}${restoreNote}`,
+    });
+
+    const nextStockDeducted = restoreResult.restored
+      ? false
+      : orderRow.stock_deducted !== 0 && orderRow.stock_deducted !== false;
+    const nextStockRestored = restoreResult.restored || orderRow.stock_restored === 1 || orderRow.stock_restored === true;
+
+    await connection.execute(
+      `UPDATE orders
+       SET status = 'Cancelled',
+           status_history = ?,
+           stock_deducted = ?,
+           stock_restored = ?,
+           stock_restored_at = IF(? = TRUE AND stock_restored_at IS NULL, NOW(), stock_restored_at)
+       WHERE id = ?`,
+      [
+        JSON.stringify(currentHistory),
+        nextStockDeducted,
+        nextStockRestored,
+        restoreResult.restored,
+        orderRow.id,
+      ]
+    );
+
+    await connection.commit();
+    connection.release();
+
+    const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [orderRow.id]);
+    const [allProducts] = await pool.execute('SELECT * FROM products');
+    const fmt = productsRoute.formatProduct || ((p) => p);
+
+    return res.status(200).json({
+      success: true,
+      alreadyCancelled: false,
+      stockRestored: restoreResult.restored,
+      skippedReason: restoreResult.skippedReason,
+      totalUnitsRestored: restoreResult.totalUnitsRestored,
+      restoredItems: restoreResult.restoredItems,
+      message: restoreResult.restored
+        ? `Order cancelled successfully and ${restoreResult.totalUnitsRestored} unit${restoreResult.totalUnitsRestored === 1 ? '' : 's'} restored to inventory.`
+        : 'Order cancelled successfully.',
+      order: formatOrder(updatedRows[0]),
+      updatedProducts: allProducts.map(fmt),
+    });
+  } catch (err) {
+    try {
+      await connection.rollback();
+    } catch (_) {}
+    connection.release();
+    console.error('Cancel order error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to cancel order. Please try again.' });
+  }
+});
+
+// PUT /api/orders/:id/status - Admin update order status with atomic, idempotent stock restoration / re-deduction
 router.put('/:id/status', adminAuthOrLocal, async (req, res) => {
   const connection = await pool.getConnection();
   try {
@@ -688,43 +902,28 @@ router.put('/:id/status', adminAuthOrLocal, async (req, res) => {
 
     const orderRow = existing[0];
     const prevStatus = orderRow.status;
-    const stockDeducted = orderRow.stock_deducted !== 0 && orderRow.stock_deducted !== false;
-    let newStockDeducted = stockDeducted;
+    let newStockDeducted = orderRow.stock_deducted !== 0 && orderRow.stock_deducted !== false;
+    let newStockRestored = orderRow.stock_restored === 1 || orderRow.stock_restored === true;
+    let restoreResult = { restored: false, skippedReason: null, restoredItems: [], totalUnitsRestored: 0 };
 
-    // Order Cancellation & Stock Restoration:
-    // If status changed to 'Cancelled' and stock was deducted, restore stock exactly once
-    if (status === 'Cancelled' && prevStatus !== 'Cancelled' && stockDeducted) {
-      let items = [];
-      try {
-        items = typeof orderRow.items === 'string' ? JSON.parse(orderRow.items) : orderRow.items;
-      } catch (_) {}
-
-      for (const item of items) {
-        if (item.id && item.qty) {
-          await connection.execute(
-            'UPDATE products SET stock = stock + ? WHERE id = ?',
-            [Number(item.qty), item.id]
-          );
-        }
+    // Order Cancellation & Atomic Idempotent Stock Restoration
+    if (status === 'Cancelled' && prevStatus !== 'Cancelled') {
+      restoreResult = await inventory.restoreOrderStockInTransaction(connection, orderRow, {
+        restoredBy: 'admin',
+        reason: req.body.note || 'Cancelled by admin',
+      });
+      if (restoreResult.restored) {
+        newStockDeducted = false;
+        newStockRestored = true;
       }
-      newStockDeducted = false;
     }
-    // If status changed FROM 'Cancelled' back to an active status, re-deduct
-    else if (status && status !== 'Cancelled' && prevStatus === 'Cancelled' && !stockDeducted) {
-      let items = [];
-      try {
-        items = typeof orderRow.items === 'string' ? JSON.parse(orderRow.items) : orderRow.items;
-      } catch (_) {}
-
-      for (const item of items) {
-        if (item.id && item.qty) {
-          await connection.execute(
-            'UPDATE products SET stock = GREATEST(0, stock - ?) WHERE id = ?',
-            [Number(item.qty), item.id]
-          );
-        }
+    // If admin explicitly moves FROM 'Cancelled' back to an active status, re-deduct
+    else if (status && status !== 'Cancelled' && status !== 'Failed' && prevStatus === 'Cancelled' && !newStockDeducted) {
+      const rededuct = await inventory.redeductOrderStockInTransaction(connection, orderRow);
+      if (rededuct.rededucted) {
+        newStockDeducted = true;
+        newStockRestored = false;
       }
-      newStockDeducted = true;
     }
 
     let currentHistory = [];
@@ -733,10 +932,13 @@ router.put('/:id/status', adminAuthOrLocal, async (req, res) => {
     } catch (_) {}
 
     if (status && status !== prevStatus) {
+      const restoreSuffix = restoreResult.restored
+        ? ` (${restoreResult.totalUnitsRestored} unit${restoreResult.totalUnitsRestored === 1 ? '' : 's'} restored to stock)`
+        : '';
       currentHistory.push({
         status,
         timestamp: new Date().toISOString(),
-        note: req.body.note || `Status updated to ${status} by admin`,
+        note: `${req.body.note || `Status updated to ${status} by admin`}${restoreSuffix}`,
       });
     }
 
@@ -746,18 +948,27 @@ router.put('/:id/status', adminAuthOrLocal, async (req, res) => {
         tracking_number = COALESCE(?, tracking_number),
         payment_status = COALESCE(?, payment_status),
         status_history = ?,
-        stock_deducted = ?
-      WHERE id = ? OR order_number = ?`,
-      [status ?? null, trackingNumber ?? null, paymentStatus ?? null, JSON.stringify(currentHistory), newStockDeducted, req.params.id, req.params.id]
+        stock_deducted = ?,
+        stock_restored = ?,
+        stock_restored_at = IF(? = TRUE AND stock_restored_at IS NULL, NOW(), IF(? = FALSE, NULL, stock_restored_at))
+      WHERE id = ?`,
+      [
+        status ?? null,
+        trackingNumber ?? null,
+        paymentStatus ?? null,
+        JSON.stringify(currentHistory),
+        newStockDeducted,
+        newStockRestored,
+        restoreResult.restored,
+        newStockRestored,
+        orderRow.id,
+      ]
     );
 
     await connection.commit();
     connection.release();
 
-    const [rows] = await pool.execute(
-      'SELECT * FROM orders WHERE id = ? OR order_number = ?',
-      [req.params.id, req.params.id]
-    );
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [orderRow.id]);
 
     const [allProducts] = await pool.execute('SELECT * FROM products');
     const fmt = productsRoute.formatProduct || ((p) => p);
@@ -765,11 +976,16 @@ router.put('/:id/status', adminAuthOrLocal, async (req, res) => {
 
     res.json({
       success: true,
+      stockRestored: restoreResult.restored,
+      totalUnitsRestored: restoreResult.totalUnitsRestored,
+      restoredItems: restoreResult.restoredItems,
       order: updatedOrder,
       updatedProducts: allProducts.map(fmt),
     });
   } catch (err) {
-    await connection.rollback();
+    try {
+      await connection.rollback();
+    } catch (_) {}
     connection.release();
     console.error('Update order status error:', err);
     res.status(500).json({ success: false, message: 'Failed to update order status.' });

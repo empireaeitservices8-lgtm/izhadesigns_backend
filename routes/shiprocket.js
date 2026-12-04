@@ -4,6 +4,8 @@ const { pool } = require('../db');
 const { adminAuthOrLocal } = require('../middleware/auth');
 const shiprocket = require('../services/shiprocket');
 const shiprocketSync = require('../services/shiprocket-sync');
+const inventory = require('../services/inventory');
+const productsRoute = require('./products');
 
 function parseOrderRow(row) {
   if (!row) return null;
@@ -547,11 +549,13 @@ router.post('/orders/:orderId/label', adminAuthOrLocal, async (req, res) => {
   }
 });
 
-// POST /api/shiprocket/orders/:orderId/cancel - Cancel Shiprocket order (Admin)
+// POST /api/shiprocket/orders/:orderId/cancel - Cancel Shiprocket order with atomic stock restoration (Admin)
 router.post('/orders/:orderId/cancel', adminAuthOrLocal, async (req, res) => {
+  const connection = await pool.getConnection();
   try {
     const row = await findOrderByParam(req.params.orderId);
     if (!row || !row.shiprocket_order_id) {
+      connection.release();
       return res.status(400).json({
         success: false,
         message: 'No Shiprocket order found for this order.',
@@ -560,44 +564,87 @@ router.post('/orders/:orderId/cancel', adminAuthOrLocal, async (req, res) => {
 
     await shiprocket.cancelShiprocketOrder(row.shiprocket_order_id);
 
-    const order = parseOrderRow(row);
+    await connection.beginTransaction();
+    const [lockedRows] = await connection.execute(
+      'SELECT * FROM orders WHERE id = ? LIMIT 1 FOR UPDATE',
+      [row.id]
+    );
+    const lockedOrder = lockedRows[0] || row;
+
+    const restoreResult = await inventory.restoreOrderStockInTransaction(connection, lockedOrder, {
+      restoredBy: 'admin',
+      reason: 'Shipment cancelled in Shiprocket',
+    });
+
+    const order = parseOrderRow(lockedOrder);
     const history = Array.isArray(order.statusHistory) ? [...order.statusHistory] : [];
+    const restoreSuffix = restoreResult.restored
+      ? ` (${restoreResult.totalUnitsRestored} unit${restoreResult.totalUnitsRestored === 1 ? '' : 's'} restored to stock)`
+      : '';
     history.push({
       status: 'Cancelled',
       timestamp: new Date().toISOString(),
-      note: 'Shipment cancelled in Shiprocket.',
+      note: `Shipment cancelled in Shiprocket.${restoreSuffix}`,
     });
 
-    await pool.execute(
+    await connection.execute(
       `UPDATE orders
        SET status = 'Cancelled',
-           status_history = ?
+           status_history = ?,
+           stock_deducted = IF(? = TRUE, FALSE, stock_deducted),
+           stock_restored = IF(? = TRUE, TRUE, stock_restored),
+           stock_restored_at = IF(? = TRUE AND stock_restored_at IS NULL, NOW(), stock_restored_at)
        WHERE id = ?`,
-      [JSON.stringify(history), row.id]
+      [
+        JSON.stringify(history),
+        restoreResult.restored,
+        restoreResult.restored,
+        restoreResult.restored,
+        row.id,
+      ]
     );
 
-    await shiprocketSync.upsertShipmentRecord({
-      orderId: row.id,
-      orderNumber: row.order_number,
-      shiprocketOrderId: row.shiprocket_order_id,
-      shiprocketShipmentId: row.shiprocket_shipment_id,
-      awbCode: row.tracking_number,
-      courierName: row.courier_name,
-      trackingUrl: row.tracking_url,
-      currentStatus: 'CANCELED',
-      currentStatusId: 8,
-      mappedOrderStatus: 'Cancelled',
-      source: 'manual',
-    });
+    await shiprocketSync.upsertShipmentRecord(
+      {
+        orderId: row.id,
+        orderNumber: row.order_number,
+        shiprocketOrderId: row.shiprocket_order_id,
+        shiprocketShipmentId: row.shiprocket_shipment_id,
+        awbCode: row.tracking_number,
+        courierName: row.courier_name,
+        trackingUrl: row.tracking_url,
+        currentStatus: 'CANCELED',
+        currentStatusId: 8,
+        mappedOrderStatus: 'Cancelled',
+        source: 'manual',
+      },
+      connection
+    );
+
+    await connection.commit();
+    connection.release();
 
     const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [row.id]);
+    const [allProducts] = await pool.execute('SELECT * FROM products');
+    const fmt = productsRoute.formatProduct || ((p) => p);
+
     res.json({
       success: true,
-      message: 'Shiprocket shipment cancelled.',
+      message: restoreResult.restored
+        ? `Shiprocket shipment cancelled and ${restoreResult.totalUnitsRestored} unit${restoreResult.totalUnitsRestored === 1 ? '' : 's'} restored to stock.`
+        : 'Shiprocket shipment cancelled.',
+      stockRestored: restoreResult.restored,
+      totalUnitsRestored: restoreResult.totalUnitsRestored,
+      restoredItems: restoreResult.restoredItems,
       order: parseOrderRow(updatedRows[0]),
+      updatedProducts: allProducts.map(fmt),
     });
   } catch (err) {
-    console.error('[Shiprocket] Cancel error:', err);
+    try {
+      await connection.rollback();
+    } catch (_) {}
+    connection.release();
+    console.error(`[Shiprocket] Cancel error: ${shiprocketSync.sanitizeLogMessage(err)}`);
     res.status(err.statusCode || 500).json({
       success: false,
       message: err.message || 'Failed to cancel Shiprocket shipment.',

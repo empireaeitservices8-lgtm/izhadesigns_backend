@@ -158,6 +158,12 @@ async function initDB() {
       await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS stock_deducted BOOLEAN DEFAULT TRUE`);
     } catch (_) {}
     try {
+      await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS stock_restored BOOLEAN DEFAULT FALSE`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS stock_restored_at TIMESTAMP NULL DEFAULT NULL`);
+    } catch (_) {}
+    try {
       await connection.execute(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS coupon_code VARCHAR(64) DEFAULT NULL`);
     } catch (_) {}
     try {
@@ -222,6 +228,21 @@ async function initDB() {
         INDEX idx_sth_order (order_id),
         INDEX idx_sth_shipment (shipment_id),
         INDEX idx_sth_awb (awb_code)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
+    // 4d. Stock Restorations idempotency & audit table (UNIQUE order_id guarantees stock is restored at most once)
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS stock_restorations (
+        id VARCHAR(64) PRIMARY KEY,
+        order_id VARCHAR(64) NOT NULL UNIQUE,
+        order_number VARCHAR(64) NOT NULL,
+        restored_by VARCHAR(64) DEFAULT 'customer',
+        reason VARCHAR(255) DEFAULT NULL,
+        restored_items JSON NOT NULL,
+        total_units_restored INT DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_stock_rest_order_num (order_number)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 

@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const { pool } = require('../db');
 const shiprocket = require('./shiprocket');
+const inventory = require('./inventory');
 
 const ORDER_STATUS_RANK = {
   'Order Placed': 1,
@@ -444,9 +445,19 @@ async function processTrackingUpdate({ orderRow, payload, source = 'webhook' }) 
       });
     }
 
+    // Restore inventory atomically if Shiprocket transitions order into Cancelled
+    let stockRestoreRes = { restored: false, totalUnitsRestored: 0 };
+    if (effectiveNextOrderStatus === 'Cancelled' && lockedOrder.status !== 'Cancelled') {
+      stockRestoreRes = await inventory.restoreOrderStockInTransaction(connection, lockedOrder, {
+        restoredBy: 'shiprocket',
+        reason: `Shiprocket cancellation (${srStatus || 'Cancelled'})`,
+      });
+    }
+
     const metadataChanged =
       statusChanged ||
       insertedEvents > 0 ||
+      stockRestoreRes.restored ||
       (cleanAwb && lockedOrder.tracking_number !== cleanAwb) ||
       (courierName && lockedOrder.courier_name !== courierName) ||
       (trackingUrl && lockedOrder.tracking_url !== trackingUrl);
@@ -460,7 +471,10 @@ async function processTrackingUpdate({ orderRow, payload, source = 'webhook' }) 
              tracking_url = COALESCE(?, tracking_url),
              shiprocket_order_id = COALESCE(?, shiprocket_order_id),
              shiprocket_shipment_id = COALESCE(?, shiprocket_shipment_id),
-             status_history = ?
+             status_history = ?,
+             stock_deducted = IF(? = TRUE, FALSE, stock_deducted),
+             stock_restored = IF(? = TRUE, TRUE, stock_restored),
+             stock_restored_at = IF(? = TRUE AND stock_restored_at IS NULL, NOW(), stock_restored_at)
          WHERE id = ?`,
         [
           effectiveNextOrderStatus,
@@ -470,6 +484,9 @@ async function processTrackingUpdate({ orderRow, payload, source = 'webhook' }) 
           srOrderId ? String(srOrderId) : null,
           srShipmentId ? String(srShipmentId) : null,
           JSON.stringify(existingHistory),
+          stockRestoreRes.restored,
+          stockRestoreRes.restored,
+          stockRestoreRes.restored,
           lockedOrder.id,
         ]
       );
