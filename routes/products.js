@@ -52,8 +52,76 @@ const upload = multer({
   },
 });
 
+function parseSpecificationsArray(raw) {
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (_) {}
+  }
+
+  const normalized = [];
+  const seenNames = new Set();
+  let hasInvalid = false;
+  let duplicateName = null;
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object') {
+      hasInvalid = true;
+      continue;
+    }
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const value = typeof item.value === 'string' ? item.value.trim() : '';
+    // Ignore completely blank rows
+    if (!name && !value) {
+      continue;
+    }
+    if (!name || !value) {
+      hasInvalid = true;
+      continue;
+    }
+    const key = name.toLowerCase();
+    if (seenNames.has(key)) {
+      duplicateName = name;
+      continue;
+    }
+    seenNames.add(key);
+    normalized.push({
+      name: name.slice(0, 120),
+      value: value.slice(0, 500),
+    });
+  }
+
+  return { normalized, hasInvalid, duplicateName };
+}
+
+function extractRowSpecifications(row) {
+  if (row && row.specifications !== undefined && row.specifications !== null) {
+    const { normalized } = parseSpecificationsArray(row.specifications);
+    return normalized;
+  }
+  // Backward compatibility for any existing product that stored earlier fixed specification columns
+  const legacyPairs = [
+    ['Pattern', row?.pattern],
+    ['Sleeves', row?.sleeves],
+    ['Silhouette', row?.silhouette],
+    ['Length', row?.length],
+    ['Lining', row?.lining],
+    ['Feeding Access', row?.feeding_access],
+    ['Neckline', row?.neckline],
+    ['Occasion', row?.occasion],
+  ];
+  return legacyPairs
+    .filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+    .map(([name, value]) => ({ name, value: value.trim() }));
+}
+
 function formatProduct(row) {
   if (!row) return null;
+  const specifications = extractRowSpecifications(row);
   return {
     id: row.id,
     name: row.name,
@@ -79,6 +147,7 @@ function formatProduct(row) {
     craft: row.craft || '',
     care: row.care || '',
     fit: row.fit || '',
+    specifications,
     createdAt: row.created_at,
   };
 }
@@ -223,17 +292,19 @@ router.get('/', async (req, res) => {
       params.push(term, term, term, term, term);
     }
 
-    // Sorting
+    // Sorting (default: newest added product first)
     if (sort === 'low') {
-      query += ' ORDER BY price ASC';
+      query += ' ORDER BY price ASC, created_at DESC';
     } else if (sort === 'high') {
-      query += ' ORDER BY price DESC';
+      query += ' ORDER BY price DESC, created_at DESC';
     } else if (sort === 'new') {
-      query += ' ORDER BY is_new DESC, created_at DESC';
+      query += ' ORDER BY created_at DESC';
     } else if (sort === 'discount') {
-      query += ' ORDER BY ((mrp - price) / mrp) DESC';
+      query += ' ORDER BY ((mrp - price) / mrp) DESC, created_at DESC';
+    } else if (sort === 'popularity') {
+      query += ' ORDER BY popularity DESC, created_at DESC';
     } else {
-      query += ' ORDER BY popularity DESC';
+      query += ' ORDER BY created_at DESC';
     }
 
     const [rows] = await pool.execute(query, params);
@@ -310,6 +381,30 @@ router.post('/', adminAuthOrLocal, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Size stock quantities cannot be negative.' });
     }
 
+    let cleanSpecs = [];
+    if (p.specifications !== undefined) {
+      if (!Array.isArray(p.specifications)) {
+        connection.release();
+        return res.status(400).json({ success: false, message: 'Specifications must be a list of name/value pairs.' });
+      }
+      const parsedSpecs = parseSpecificationsArray(p.specifications);
+      if (parsedSpecs.hasInvalid) {
+        connection.release();
+        return res.status(400).json({
+          success: false,
+          message: 'Every specification must have both a non-empty name and value.',
+        });
+      }
+      if (parsedSpecs.duplicateName) {
+        connection.release();
+        return res.status(400).json({
+          success: false,
+          message: `Duplicate specification name "${parsedSpecs.duplicateName}". Please use unique specification names.`,
+        });
+      }
+      cleanSpecs = parsedSpecs.normalized;
+    }
+
     const imageResult = await processProductImages({
       name: p.name || 'product',
       id,
@@ -334,8 +429,9 @@ router.post('/', adminAuthOrLocal, async (req, res) => {
     await connection.execute(
       `INSERT INTO products (
         id, name, category, category_slug, color, price, mrp, stock, sizes, sold_out_sizes, size_chart,
-        image, gallery, image_public_id, gallery_public_ids, is_new, new_days, popularity, description, fabric, craft, care, fit
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        image, gallery, image_public_id, gallery_public_ids, is_new, new_days, popularity,
+        description, fabric, craft, care, fit, specifications
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         p.name,
@@ -360,6 +456,7 @@ router.post('/', adminAuthOrLocal, async (req, res) => {
         p.craft || '',
         p.care || '',
         p.fit || '',
+        JSON.stringify(cleanSpecs),
       ]
     );
 
@@ -405,6 +502,30 @@ router.put('/:id', adminAuthOrLocal, async (req, res) => {
     if (parsedSizeStock.invalidNegative) {
       connection.release();
       return res.status(400).json({ success: false, message: 'Size stock quantities cannot be negative.' });
+    }
+
+    let updatedSpecsJson = null;
+    if (p.specifications !== undefined) {
+      if (!Array.isArray(p.specifications)) {
+        connection.release();
+        return res.status(400).json({ success: false, message: 'Specifications must be a list of name/value pairs.' });
+      }
+      const parsedSpecs = parseSpecificationsArray(p.specifications);
+      if (parsedSpecs.hasInvalid) {
+        connection.release();
+        return res.status(400).json({
+          success: false,
+          message: 'Every specification must have both a non-empty name and value.',
+        });
+      }
+      if (parsedSpecs.duplicateName) {
+        connection.release();
+        return res.status(400).json({
+          success: false,
+          message: `Duplicate specification name "${parsedSpecs.duplicateName}". Please use unique specification names.`,
+        });
+      }
+      updatedSpecsJson = JSON.stringify(parsedSpecs.normalized);
     }
 
     let newImage = p.image !== undefined ? p.image : existing.image;
@@ -482,7 +603,8 @@ router.put('/:id', adminAuthOrLocal, async (req, res) => {
         fabric = COALESCE(?, fabric),
         craft = COALESCE(?, craft),
         care = COALESCE(?, care),
-        fit = COALESCE(?, fit)
+        fit = COALESCE(?, fit),
+        specifications = COALESCE(?, specifications)
       WHERE id = ?`,
       [
         p.name ?? null,
@@ -507,6 +629,7 @@ router.put('/:id', adminAuthOrLocal, async (req, res) => {
         p.craft ?? null,
         p.care ?? null,
         p.fit ?? null,
+        updatedSpecsJson,
         req.params.id,
       ]
     );

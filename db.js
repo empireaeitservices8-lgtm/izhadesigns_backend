@@ -122,6 +122,33 @@ async function initDB() {
     try {
       await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS gallery_public_ids JSON NULL`);
     } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS pattern VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS sleeves VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS silhouette VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS length VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS lining VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS feeding_access VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS neckline VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS occasion VARCHAR(255) DEFAULT ''`);
+    } catch (_) {}
+    try {
+      await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS specifications JSON NULL`);
+    } catch (_) {}
 
     // 3b. Product Variants table (size-wise inventory management)
     await connection.execute(`
