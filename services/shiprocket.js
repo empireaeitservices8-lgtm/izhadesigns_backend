@@ -4,6 +4,10 @@ const SHIPROCKET_BASE_URL = 'https://apiv2.shiprocket.in/v1/external';
 let cachedToken = null;
 let tokenExpiresAt = 0;
 
+// In-memory registered pickup locations cache (10 minutes)
+let cachedPickupLocations = null;
+let pickupLocationsExpiresAt = 0;
+
 function getConfig() {
   return {
     email: (process.env.SHIPROCKET_EMAIL || '').trim(),
@@ -117,11 +121,74 @@ function cleanIndianPhone(phone) {
 }
 
 /**
+ * Fetch and cache registered pickup locations from Shiprocket account.
+ */
+async function getPickupLocations(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && Array.isArray(cachedPickupLocations) && now < pickupLocationsExpiresAt) {
+    return cachedPickupLocations;
+  }
+
+  const data = await shiprocketRequest('/settings/company/pickup');
+  const rawList = data?.data?.shipping_address || [];
+  const locations = rawList
+    .filter((a) => a && a.pickup_location)
+    .map((a) => ({
+      id: a.id || null,
+      pickupLocation: String(a.pickup_location).trim(),
+      pincode: String(a.pin_code || '').replace(/\D/g, ''),
+      city: a.city || '',
+      state: a.state || '',
+      status: Number(a.status || 0),
+    }));
+
+  cachedPickupLocations = locations;
+  pickupLocationsExpiresAt = now + 10 * 60 * 1000;
+  return locations;
+}
+
+/**
+ * Resolve a valid Shiprocket pickup location nickname.
+ * If the configured SHIPROCKET_PICKUP_LOCATION (e.g. default "Primary") is not registered
+ * in the Shiprocket account, automatically falls back to the active registered pickup address.
+ */
+async function resolvePickupLocation(requestedName) {
+  const cfg = getConfig();
+  const preferred = String(requestedName || cfg.pickupLocation || '').trim();
+
+  try {
+    const locations = await getPickupLocations();
+    if (locations.length > 0) {
+      if (preferred) {
+        const exact = locations.find(
+          (l) => l.pickupLocation.toLowerCase() === preferred.toLowerCase()
+        );
+        if (exact) return exact;
+      }
+      // Prefer active (status === 2) pickup location, otherwise first available
+      const active = locations.find((l) => l.status === 2) || locations[0];
+      return active;
+    }
+  } catch (err) {
+    console.warn('[Shiprocket] Unable to fetch pickup locations, using env fallback:', err.message);
+  }
+
+  return {
+    pickupLocation: preferred || 'Primary',
+    pincode: cfg.pickupPincode || '682001',
+  };
+}
+
+/**
  * Check courier serviceability & estimated delivery days for a destination PIN code
  */
 async function checkServiceability({ deliveryPincode, pickupPincode, weight = 0.5, cod = 0 }) {
   const cfg = getConfig();
-  const pickup = String(pickupPincode || cfg.pickupPincode || '682001').replace(/\D/g, '');
+  let pickup = String(pickupPincode || cfg.pickupPincode || '').replace(/\D/g, '');
+  if (pickup.length !== 6) {
+    const resolved = await resolvePickupLocation();
+    pickup = String(resolved.pincode || '682001').replace(/\D/g, '');
+  }
   const delivery = String(deliveryPincode || '').replace(/\D/g, '');
 
   if (delivery.length !== 6) {
@@ -146,6 +213,12 @@ async function checkServiceability({ deliveryPincode, pickupPincode, weight = 0.
     [...couriers].sort((a, b) => Number(a.rate || 9999) - Number(b.rate || 9999))[0] ||
     null;
 
+  const sortedCouriers = [...couriers].sort((a, b) => {
+    if (recommended && a.courier_company_id === recommended.courier_company_id) return -1;
+    if (recommended && b.courier_company_id === recommended.courier_company_id) return 1;
+    return Number(a.rate || 9999) - Number(b.rate || 9999);
+  });
+
   return {
     serviceable: couriers.length > 0,
     pickupPincode: pickup,
@@ -161,13 +234,15 @@ async function checkServiceability({ deliveryPincode, pickupPincode, weight = 0.
           codAvailable: Boolean(recommended.cod),
         }
       : null,
-    couriers: couriers.slice(0, 8).map((c) => ({
+    couriers: sortedCouriers.slice(0, 15).map((c) => ({
       courierId: c.courier_company_id,
       courierName: c.courier_name,
       rate: Number(c.rate || 0),
       etd: c.etd || null,
       estimatedDeliveryDays: c.estimated_delivery_days || null,
       rating: c.rating || null,
+      codAvailable: Boolean(c.cod),
+      recommended: Boolean(recommended && c.courier_company_id === recommended.courier_company_id),
     })),
   };
 }
@@ -216,10 +291,12 @@ async function createAdhocOrder(order, dimensions = {}) {
     String(order.paymentMethod || '').toLowerCase().includes('cod') ||
     String(order.paymentMethod || '').toLowerCase().includes('cash');
 
+  const resolvedPickup = await resolvePickupLocation(dimensions.pickupLocation || cfg.pickupLocation);
+
   const payload = {
     order_id: String(order.orderNumber || order.id),
     order_date: formatShiprocketDate(order.createdAt),
-    pickup_location: dimensions.pickupLocation || cfg.pickupLocation || 'Primary',
+    pickup_location: resolvedPickup.pickupLocation,
     billing_customer_name: first,
     billing_last_name: last,
     billing_address: String(addr.line || addr.address || 'Address on file').slice(0, 190),
@@ -248,9 +325,21 @@ async function createAdhocOrder(order, dimensions = {}) {
     body: payload,
   });
 
+  // Shiprocket sometimes returns HTTP 200 with an error message and no order_id/shipment_id
+  if (!data || (!data.order_id && !data.shipment_id)) {
+    const errMsg =
+      data?.message ||
+      'Shiprocket did not return an order or shipment ID. Verify pickup location and delivery address.';
+    const err = new Error(errMsg);
+    err.statusCode = 400;
+    err.details = data;
+    throw err;
+  }
+
   return {
     shiprocketOrderId: data.order_id ? String(data.order_id) : null,
     shiprocketShipmentId: data.shipment_id ? String(data.shipment_id) : null,
+    pickupLocation: resolvedPickup.pickupLocation,
     status: data.status || 'NEW',
     awbCode: data.awb_code ? String(data.awb_code) : null,
     courierName: data.courier_name || null,
@@ -297,10 +386,21 @@ async function assignAWB(shipmentId, courierId) {
  * Schedule courier pickup for a shipment
  */
 async function requestPickup(shipmentId) {
-  return shiprocketRequest('/courier/generate/pickup', {
+  const data = await shiprocketRequest('/courier/generate/pickup', {
     method: 'POST',
     body: { shipment_id: [Number(shipmentId)] },
   });
+
+  const resp = data?.response || data || {};
+  const scheduled = data?.pickup_status === 1 || Boolean(resp.pickup_token_number);
+
+  return {
+    scheduled,
+    pickupTokenNumber: resp.pickup_token_number || null,
+    pickupScheduledDate: resp.pickup_scheduled_date || null,
+    message: resp.data || data?.message || (scheduled ? 'Pickup scheduled successfully.' : 'Pickup request submitted.'),
+    raw: data,
+  };
 }
 
 /**
@@ -424,6 +524,8 @@ module.exports = {
   getConfig,
   isConfigured,
   getAuthToken,
+  getPickupLocations,
+  resolvePickupLocation,
   checkServiceability,
   createAdhocOrder,
   assignAWB,

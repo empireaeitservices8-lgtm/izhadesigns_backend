@@ -46,19 +46,88 @@ async function findOrderByParam(orderParam) {
   return rows.length > 0 ? rows[0] : null;
 }
 
+function isValidAwb(val) {
+  if (!val) return false;
+  const s = String(val).trim();
+  if (!s || s.toUpperCase() === 'N/A') return false;
+  if (s.startsWith('COD-') || s.startsWith('pay_')) return false;
+  return true;
+}
+
 // GET /api/shiprocket/status - Check whether Shiprocket is configured (Admin)
-router.get('/status', adminAuthOrLocal, (req, res) => {
+router.get('/status', adminAuthOrLocal, async (req, res) => {
   const cfg = shiprocket.getConfig();
+  let resolvedPickupLocation = cfg.pickupLocation;
+  let resolvedPickupPincode = cfg.pickupPincode;
+
+  if (shiprocket.isConfigured()) {
+    try {
+      const resolved = await shiprocket.resolvePickupLocation(cfg.pickupLocation);
+      if (resolved?.pickupLocation) resolvedPickupLocation = resolved.pickupLocation;
+      if (resolved?.pincode) resolvedPickupPincode = resolved.pincode;
+    } catch (_) {}
+  }
+
   res.json({
     success: true,
     configured: shiprocket.isConfigured(),
-    pickupLocation: cfg.pickupLocation,
-    pickupPincode: cfg.pickupPincode,
+    pickupLocation: resolvedPickupLocation,
+    pickupPincode: resolvedPickupPincode,
     autoCreate: cfg.autoCreate,
     webhookConfigured: Boolean(cfg.webhookToken),
     pollEnabled: cfg.pollEnabled,
     pollIntervalMinutes: cfg.pollIntervalMinutes,
   });
+});
+
+// GET /api/shiprocket/orders/:orderId/couriers - Retrieve available courier options for an order (Admin)
+router.get('/orders/:orderId/couriers', adminAuthOrLocal, async (req, res) => {
+  try {
+    if (!shiprocket.isConfigured()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Shiprocket credentials are not configured on the server.',
+      });
+    }
+
+    const row = await findOrderByParam(req.params.orderId);
+    if (!row) {
+      return res.status(404).json({ success: false, message: 'Order not found.' });
+    }
+
+    const order = parseOrderRow(row);
+    const deliveryPincode = String(order.shippingAddress?.pincode || '').replace(/\D/g, '');
+    if (deliveryPincode.length !== 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Order does not have a valid 6-digit delivery PIN code.',
+      });
+    }
+
+    const isCOD =
+      String(order.paymentMethod || '').toLowerCase().includes('cod') ||
+      String(order.paymentMethod || '').toLowerCase().includes('cash');
+    const weight = Math.max(0.1, Number(req.query.weight) || 0.5);
+
+    const svc = await shiprocket.checkServiceability({
+      deliveryPincode,
+      weight,
+      cod: isCOD ? 1 : 0,
+    });
+
+    return res.json({
+      success: true,
+      orderNumber: order.orderNumber,
+      paymentMode: isCOD ? 'COD' : 'Prepaid',
+      ...svc,
+    });
+  } catch (err) {
+    console.error(`[Shiprocket] Fetch couriers error: ${shiprocketSync.sanitizeLogMessage(err)}`);
+    res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.message || 'Failed to retrieve available couriers from Shiprocket.',
+    });
+  }
 });
 
 // GET /api/shiprocket/serviceability?pincode=682016&cod=0&weight=0.5
@@ -118,19 +187,19 @@ router.post('/orders/:orderId/ship', adminAuthOrLocal, async (req, res) => {
       height = 5,
       weight = 0.5,
       pickupLocation,
-      assignCourier = true,
+      assignCourier = false,
       courierId,
     } = req.body || {};
 
     let srOrderId = order.shiprocketOrderId;
     let srShipmentId = order.shiprocketShipmentId;
-    let awbCode = order.trackingNumber;
+    let awbCode = isValidAwb(order.trackingNumber) ? order.trackingNumber : null;
     let courierName = order.courierName;
     let trackingUrl = order.trackingUrl;
     let pickupScheduled = false;
     const warnings = [];
 
-    // 1. Create order in Shiprocket if not already created
+    // 1. Create order in Shiprocket if not already created (prevents duplicate shipment creation)
     if (!srOrderId || !srShipmentId) {
       const created = await shiprocket.createAdhocOrder(order, {
         length,
@@ -141,12 +210,42 @@ router.post('/orders/:orderId/ship', adminAuthOrLocal, async (req, res) => {
       });
       srOrderId = created.shiprocketOrderId;
       srShipmentId = created.shiprocketShipmentId;
-      if (created.awbCode) awbCode = created.awbCode;
+      if (isValidAwb(created.awbCode)) awbCode = created.awbCode;
       if (created.courierName) courierName = created.courierName;
     }
 
-    // 2. Assign courier AWB if requested and not yet assigned
-    if (assignCourier && srShipmentId && !awbCode) {
+    if (!srOrderId && !srShipmentId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Shiprocket did not return an order or shipment ID. Please verify pickup address and order details.',
+      });
+    }
+
+    // 2. Fetch available couriers for this order's PIN code (so admin can choose a courier if AWB not yet assigned)
+    let couriers = [];
+    let recommendedCourier = null;
+    if (!awbCode) {
+      try {
+        const deliveryPincode = String(order.shippingAddress?.pincode || '').replace(/\D/g, '');
+        if (deliveryPincode.length === 6) {
+          const isCOD =
+            String(order.paymentMethod || '').toLowerCase().includes('cod') ||
+            String(order.paymentMethod || '').toLowerCase().includes('cash');
+          const svc = await shiprocket.checkServiceability({
+            deliveryPincode,
+            weight: Number(weight) || 0.5,
+            cod: isCOD ? 1 : 0,
+          });
+          couriers = svc.couriers || [];
+          recommendedCourier = svc.recommendedCourier || null;
+        }
+      } catch (svcErr) {
+        warnings.push('Shipment created, but courier options could not be preloaded.');
+      }
+    }
+
+    // 3. Assign courier AWB immediately if explicitly requested or courierId supplied
+    if ((assignCourier || courierId) && srShipmentId && !awbCode) {
       try {
         const awbResult = await shiprocket.assignAWB(srShipmentId, courierId);
         awbCode = awbResult.awbCode;
@@ -157,29 +256,32 @@ router.post('/orders/:orderId/ship', adminAuthOrLocal, async (req, res) => {
       }
     }
 
-    // 3. Schedule pickup if AWB is available
-    if (srShipmentId && awbCode) {
+    // 4. Schedule pickup automatically only when AWB was assigned during this request
+    if ((assignCourier || courierId) && srShipmentId && awbCode) {
       if (!trackingUrl) {
         trackingUrl = `https://shiprocket.co/tracking/${encodeURIComponent(awbCode)}`;
       }
       try {
-        await shiprocket.requestPickup(srShipmentId);
-        pickupScheduled = true;
+        const pickupRes = await shiprocket.requestPickup(srShipmentId);
+        pickupScheduled = Boolean(pickupRes?.scheduled);
       } catch (pickupErr) {
         warnings.push(pickupErr.message || 'AWB assigned, but pickup scheduling could not be completed automatically.');
       }
     }
 
-    // 4. Update order in TiDB with Shiprocket metadata & status history
+    // 5. Update order in TiDB with Shiprocket metadata & status history
     const nextStatus = awbCode ? 'Shipped' : order.status === 'Order Placed' ? 'Packed' : order.status;
     const history = Array.isArray(order.statusHistory) ? [...order.statusHistory] : [];
-    history.push({
-      status: nextStatus,
-      timestamp: new Date().toISOString(),
-      note: awbCode
-        ? `Shipped via Shiprocket (${courierName || 'Courier'}, AWB: ${awbCode}).`
-        : `Order pushed to Shiprocket (Shipment ID: ${srShipmentId}).`,
-    });
+    const shipNote = awbCode
+      ? `Shipped via Shiprocket (${courierName || 'Courier'}, AWB: ${awbCode}).`
+      : `Order pushed to Shiprocket (Shipment ID: ${srShipmentId}).`;
+    if (!history.some((h) => h && h.note === shipNote)) {
+      history.push({
+        status: nextStatus,
+        timestamp: new Date().toISOString(),
+        note: shipNote,
+      });
+    }
 
     await pool.execute(
       `UPDATE orders
@@ -224,9 +326,11 @@ router.post('/orders/:orderId/ship', adminAuthOrLocal, async (req, res) => {
       success: true,
       message: awbCode
         ? `Shipment created with ${courierName || 'Shiprocket'} (AWB: ${awbCode}).`
-        : 'Order created in Shiprocket. Assign a courier to generate the AWB.',
+        : 'Shiprocket shipment created. Select a courier below to generate AWB.',
       pickupScheduled,
       warnings,
+      couriers,
+      recommendedCourier,
       shiprocket: {
         orderId: srOrderId,
         shipmentId: srShipmentId,
@@ -267,14 +371,20 @@ router.post('/orders/:orderId/assign-awb', adminAuthOrLocal, async (req, res) =>
       });
     }
 
-    const { courierId } = req.body || {};
+    const { courierId, requestPickup: shouldSchedulePickup = false } = req.body || {};
     const awbResult = await shiprocket.assignAWB(row.shiprocket_shipment_id, courierId);
 
     let pickupScheduled = false;
-    try {
-      await shiprocket.requestPickup(row.shiprocket_shipment_id);
-      pickupScheduled = true;
-    } catch (_) {}
+    let pickupMessage = null;
+    if (shouldSchedulePickup) {
+      try {
+        const pickupRes = await shiprocket.requestPickup(row.shiprocket_shipment_id);
+        pickupScheduled = Boolean(pickupRes?.scheduled);
+        pickupMessage = pickupRes?.message || null;
+      } catch (pickupErr) {
+        pickupMessage = pickupErr.message || null;
+      }
+    }
 
     const order = parseOrderRow(row);
     const history = Array.isArray(order.statusHistory) ? [...order.statusHistory] : [];
@@ -317,15 +427,90 @@ router.post('/orders/:orderId/assign-awb', adminAuthOrLocal, async (req, res) =>
     const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [row.id]);
     res.json({
       success: true,
-      message: `AWB ${awbResult.awbCode} assigned (${awbResult.courierName || 'Shiprocket'}).`,
+      message: `AWB ${awbResult.awbCode} generated (${awbResult.courierName || 'Shiprocket'}).`,
       pickupScheduled,
+      pickupMessage,
       order: parseOrderRow(updatedRows[0]),
     });
   } catch (err) {
-    console.error('[Shiprocket] Assign AWB error:', err);
+    console.error(`[Shiprocket] Assign AWB error: ${shiprocketSync.sanitizeLogMessage(err)}`);
     res.status(err.statusCode || 500).json({
       success: false,
       message: err.message || 'Failed to assign AWB.',
+    });
+  }
+});
+
+// POST /api/shiprocket/orders/:orderId/pickup - Schedule courier pickup for an AWB-assigned shipment (Admin)
+router.post('/orders/:orderId/pickup', adminAuthOrLocal, async (req, res) => {
+  try {
+    if (!shiprocket.isConfigured()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Shiprocket credentials are not configured on the server.',
+      });
+    }
+
+    const row = await findOrderByParam(req.params.orderId);
+    if (!row || !row.shiprocket_shipment_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'No Shiprocket shipment found for this order.',
+      });
+    }
+
+    if (!isValidAwb(row.tracking_number)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Generate an AWB before scheduling pickup.',
+      });
+    }
+
+    const pickupRes = await shiprocket.requestPickup(row.shiprocket_shipment_id);
+    const order = parseOrderRow(row);
+    const history = Array.isArray(order.statusHistory) ? [...order.statusHistory] : [];
+    const pickupNote = `Shiprocket pickup scheduled${pickupRes.pickupScheduledDate ? ` for ${pickupRes.pickupScheduledDate}` : ''}${pickupRes.pickupTokenNumber ? ` (Token: ${pickupRes.pickupTokenNumber})` : ''}.`;
+
+    if (!history.some((h) => h && h.note === pickupNote)) {
+      history.push({
+        status: order.status || 'Shipped',
+        timestamp: new Date().toISOString(),
+        note: pickupNote,
+      });
+      await pool.execute(
+        'UPDATE orders SET status_history = ? WHERE id = ?',
+        [JSON.stringify(history), row.id]
+      );
+    }
+
+    await shiprocketSync.upsertShipmentRecord({
+      orderId: row.id,
+      orderNumber: row.order_number,
+      shiprocketOrderId: row.shiprocket_order_id,
+      shiprocketShipmentId: row.shiprocket_shipment_id,
+      awbCode: row.tracking_number,
+      courierName: row.courier_name,
+      trackingUrl: row.tracking_url,
+      currentStatus: 'PICKUP SCHEDULED',
+      currentStatusId: 3,
+      mappedOrderStatus: order.status || 'Shipped',
+      source: 'manual',
+    });
+
+    const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [row.id]);
+    res.json({
+      success: true,
+      pickupScheduled: true,
+      pickupTokenNumber: pickupRes.pickupTokenNumber,
+      pickupScheduledDate: pickupRes.pickupScheduledDate,
+      message: pickupRes.message || 'Courier pickup scheduled successfully.',
+      order: parseOrderRow(updatedRows[0]),
+    });
+  } catch (err) {
+    console.error(`[Shiprocket] Schedule pickup error: ${shiprocketSync.sanitizeLogMessage(err)}`);
+    res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.message || 'Failed to schedule courier pickup.',
     });
   }
 });
