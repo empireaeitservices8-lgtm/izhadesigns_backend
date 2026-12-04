@@ -711,7 +711,9 @@ router.post('/orders/:orderId/cancel', adminAuthOrLocal, async (req, res) => {
 
     const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [row.id]);
     const [allProducts] = await pool.execute('SELECT * FROM products');
-    const fmt = productsRoute.formatProduct || ((p) => p);
+    const updatedProducts = productsRoute.formatProductsWithVariants
+      ? await productsRoute.formatProductsWithVariants(allProducts)
+      : allProducts.map(productsRoute.formatProduct || ((p) => p));
 
     res.json({
       success: true,
@@ -722,7 +724,7 @@ router.post('/orders/:orderId/cancel', adminAuthOrLocal, async (req, res) => {
       totalUnitsRestored: restoreResult.totalUnitsRestored,
       restoredItems: restoreResult.restoredItems,
       order: parseOrderRow(updatedRows[0]),
-      updatedProducts: allProducts.map(fmt),
+      updatedProducts,
     });
   } catch (err) {
     try {

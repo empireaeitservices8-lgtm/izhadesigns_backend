@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const { pool } = require('../db');
 const { authenticate, requireAdmin } = require('../middleware/auth');
+const inventory = require('../services/inventory');
 const {
   uploadProductImage,
   deleteCloudinaryImage,
@@ -80,6 +81,11 @@ function formatProduct(row) {
     fit: row.fit || '',
     createdAt: row.created_at,
   };
+}
+
+async function formatProductsWithVariants(rows, dbConn = pool) {
+  const formatted = (rows || []).map(formatProduct).filter(Boolean);
+  return inventory.attachVariantsToProducts(formatted, dbConn);
 }
 
 /**
@@ -231,7 +237,9 @@ router.get('/', async (req, res) => {
     }
 
     const [rows] = await pool.execute(query, params);
-    const products = rows.map(formatProduct);
+    const products = await formatProductsWithVariants(rows);
+
+    res.set('Cache-Control', 'no-store');
 
     // Pagination if requested
     const pageSize = Number(limit) || 0;
@@ -269,7 +277,8 @@ router.get('/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Product not found.' });
     }
 
-    const product = formatProduct(rows[0]);
+    const enriched = await formatProductsWithVariants([rows[0]]);
+    const product = enriched[0];
 
     // Fetch reviews for this product
     const [reviews] = await pool.execute(
@@ -278,6 +287,7 @@ router.get('/:id', async (req, res) => {
     );
 
     product.reviews = reviews;
+    res.set('Cache-Control', 'no-store');
     res.json({ success: true, product });
   } catch (err) {
     console.error('Product detail error:', err);
@@ -287,10 +297,18 @@ router.get('/:id', async (req, res) => {
 
 // POST /api/products - Admin create product
 router.post('/', adminAuthOrLocal, async (req, res) => {
+  const connection = await pool.getConnection();
   try {
     const p = req.body;
     const id = p.id || `p_${Date.now()}`;
     const slug = (p.categorySlug || p.category || 'dresses').toLowerCase().replace(/\s+/g, '-');
+
+    const rawSizes = Array.isArray(p.sizes) && p.sizes.length > 0 ? p.sizes : ['S', 'M', 'L', 'XL'];
+    const parsedSizeStock = inventory.parseSizeStockInput(p.sizeStock, p.variants, rawSizes);
+    if (parsedSizeStock.invalidNegative) {
+      connection.release();
+      return res.status(400).json({ success: false, message: 'Size stock quantities cannot be negative.' });
+    }
 
     const imageResult = await processProductImages({
       name: p.name || 'product',
@@ -299,7 +317,21 @@ router.post('/', adminAuthOrLocal, async (req, res) => {
       gallery: p.gallery || [p.image || '/images/about.jpg'],
     });
 
-    await pool.execute(
+    const initialStock = parsedSizeStock.provided
+      ? parsedSizeStock.entries.reduce((sum, e) => sum + e.stock, 0)
+      : p.stock !== undefined
+        ? Math.max(0, Math.floor(Number(p.stock) || 0))
+        : 15;
+    const initialSoldOut = parsedSizeStock.provided
+      ? parsedSizeStock.entries.filter((e) => e.stock <= 0).map((e) => e.size)
+      : p.soldOutSizes || [];
+    const initialSizes = parsedSizeStock.provided
+      ? parsedSizeStock.entries.map((e) => e.size)
+      : rawSizes;
+
+    await connection.beginTransaction();
+
+    await connection.execute(
       `INSERT INTO products (
         id, name, category, category_slug, color, price, mrp, stock, sizes, sold_out_sizes, size_chart,
         image, gallery, image_public_id, gallery_public_ids, is_new, new_days, popularity, description, fabric, craft, care, fit
@@ -312,9 +344,9 @@ router.post('/', adminAuthOrLocal, async (req, res) => {
         p.color || 'Dusty Rose',
         p.price || 0,
         p.mrp || p.price || 0,
-        p.stock !== undefined ? Math.max(0, Math.floor(Number(p.stock) || 0)) : 15,
-        JSON.stringify(p.sizes || ['S', 'M', 'L', 'XL']),
-        JSON.stringify(p.soldOutSizes || []),
+        initialStock,
+        JSON.stringify(initialSizes),
+        JSON.stringify(initialSoldOut),
         JSON.stringify(p.sizeChart || []),
         imageResult.image,
         JSON.stringify(imageResult.gallery),
@@ -331,9 +363,23 @@ router.post('/', adminAuthOrLocal, async (req, res) => {
       ]
     );
 
+    if (parsedSizeStock.provided) {
+      await inventory.syncProductVariantsInTransaction(connection, id, {
+        entries: parsedSizeStock.entries,
+      });
+    }
+
+    await connection.commit();
+    connection.release();
+
     const [rows] = await pool.execute('SELECT * FROM products WHERE id = ?', [id]);
-    res.status(201).json({ success: true, product: formatProduct(rows[0]) });
+    const enriched = await formatProductsWithVariants(rows);
+    res.status(201).json({ success: true, product: enriched[0] });
   } catch (err) {
+    try {
+      await connection.rollback();
+    } catch (_) {}
+    connection.release();
     console.error('Create product error:', err);
     res.status(500).json({ success: false, message: 'Failed to create product.' });
   }
@@ -341,15 +387,25 @@ router.post('/', adminAuthOrLocal, async (req, res) => {
 
 // PUT /api/products/:id - Admin update product
 router.put('/:id', adminAuthOrLocal, async (req, res) => {
+  const connection = await pool.getConnection();
   try {
     const p = req.body;
     const [existingRows] = await pool.execute('SELECT * FROM products WHERE id = ?', [req.params.id]);
     if (existingRows.length === 0) {
+      connection.release();
       return res.status(404).json({ success: false, message: 'Product not found.' });
     }
     const existing = existingRows[0];
     const existingGallery = typeof existing.gallery === 'string' ? JSON.parse(existing.gallery) : (existing.gallery || []);
     const existingGalleryIds = typeof existing.gallery_public_ids === 'string' ? JSON.parse(existing.gallery_public_ids) : (existing.gallery_public_ids || []);
+    const existingSizes = typeof existing.sizes === 'string' ? JSON.parse(existing.sizes) : (existing.sizes || []);
+
+    const effectiveSizes = Array.isArray(p.sizes) && p.sizes.length > 0 ? p.sizes : existingSizes;
+    const parsedSizeStock = inventory.parseSizeStockInput(p.sizeStock, p.variants, effectiveSizes);
+    if (parsedSizeStock.invalidNegative) {
+      connection.release();
+      return res.status(400).json({ success: false, message: 'Size stock quantities cannot be negative.' });
+    }
 
     let newImage = p.image !== undefined ? p.image : existing.image;
     let newGallery = p.gallery !== undefined ? p.gallery : existingGallery;
@@ -386,7 +442,24 @@ router.put('/:id', adminAuthOrLocal, async (req, res) => {
       }
     }
 
-    await pool.execute(
+    await connection.beginTransaction();
+
+    // Check if product currently uses size-wise variants
+    const [existingVariants] = await connection.execute(
+      'SELECT id, size, stock FROM product_variants WHERE product_id = ? AND is_active = TRUE FOR UPDATE',
+      [req.params.id]
+    );
+    const hasExistingVariants = existingVariants.length > 0;
+
+    // Do not let a plain legacy `stock` field overwrite variant-calculated total stock
+    const directStockParam =
+      parsedSizeStock.provided || hasExistingVariants
+        ? null
+        : p.stock !== undefined && p.stock !== null
+          ? Math.max(0, Math.floor(Number(p.stock) || 0))
+          : null;
+
+    await connection.execute(
       `UPDATE products SET
         name = COALESCE(?, name),
         category = COALESCE(?, category),
@@ -418,9 +491,9 @@ router.put('/:id', adminAuthOrLocal, async (req, res) => {
         p.color ?? null,
         p.price ?? null,
         p.mrp ?? null,
-        p.stock !== undefined && p.stock !== null ? Math.max(0, Math.floor(Number(p.stock) || 0)) : null,
+        directStockParam,
         p.sizes ? JSON.stringify(p.sizes) : null,
-        p.soldOutSizes ? JSON.stringify(p.soldOutSizes) : null,
+        !parsedSizeStock.provided && p.soldOutSizes ? JSON.stringify(p.soldOutSizes) : null,
         p.sizeChart ? JSON.stringify(p.sizeChart) : null,
         p.image !== undefined ? imageResult.image : null,
         p.gallery !== undefined ? JSON.stringify(imageResult.gallery) : null,
@@ -438,6 +511,27 @@ router.put('/:id', adminAuthOrLocal, async (req, res) => {
       ]
     );
 
+    if (parsedSizeStock.provided) {
+      await inventory.syncProductVariantsInTransaction(connection, req.params.id, {
+        entries: parsedSizeStock.entries,
+      });
+    } else if (p.sizeStockDelta && p.sizeStockDelta.size && Number.isFinite(Number(p.sizeStockDelta.delta))) {
+      // Quick per-size +/- adjustment from admin product cards
+      const normSz = inventory.normalizeSize(p.sizeStockDelta.size);
+      const delta = Math.trunc(Number(p.sizeStockDelta.delta));
+      if (normSz) {
+        const matched = existingVariants.find((v) => inventory.normalizeSize(v.size) === normSz);
+        if (matched) {
+          const nextQty = Math.max(0, Math.floor(Number(matched.stock) || 0) + delta);
+          await connection.execute('UPDATE product_variants SET stock = ? WHERE id = ?', [nextQty, matched.id]);
+          await inventory.recalculateProductTotalsInTransaction(connection, req.params.id);
+        }
+      }
+    }
+
+    await connection.commit();
+    connection.release();
+
     // Clean up replaced images asynchronously
     if (toDeleteCloudinary.length > 0) {
       Promise.allSettled(toDeleteCloudinary.map((pubId) => deleteCloudinaryImage(pubId))).catch((err) => {
@@ -446,8 +540,13 @@ router.put('/:id', adminAuthOrLocal, async (req, res) => {
     }
 
     const [rows] = await pool.execute('SELECT * FROM products WHERE id = ?', [req.params.id]);
-    res.json({ success: true, product: formatProduct(rows[0]) });
+    const enriched = await formatProductsWithVariants(rows);
+    res.json({ success: true, product: enriched[0] });
   } catch (err) {
+    try {
+      await connection.rollback();
+    } catch (_) {}
+    connection.release();
     console.error('Update product error:', err);
     res.status(500).json({ success: false, message: 'Failed to update product.' });
   }
@@ -485,6 +584,7 @@ router.delete('/:id', adminAuthOrLocal, async (req, res) => {
         } catch (_) {}
       }
 
+      await pool.execute('DELETE FROM product_variants WHERE product_id = ?', [req.params.id]);
       await pool.execute('DELETE FROM products WHERE id = ?', [req.params.id]);
 
       // Delete from Cloudinary
@@ -494,6 +594,7 @@ router.delete('/:id', adminAuthOrLocal, async (req, res) => {
         });
       }
     } else {
+      await pool.execute('DELETE FROM product_variants WHERE product_id = ?', [req.params.id]);
       await pool.execute('DELETE FROM products WHERE id = ?', [req.params.id]);
     }
 
@@ -505,4 +606,5 @@ router.delete('/:id', adminAuthOrLocal, async (req, res) => {
 });
 
 router.formatProduct = formatProduct;
+router.formatProductsWithVariants = formatProductsWithVariants;
 module.exports = router;

@@ -385,55 +385,14 @@ router.post('/', optionalAuth, async (req, res) => {
     const finalPaymentStatus = req.body.paymentStatus || (isCOD ? 'Pending' : 'Paid');
     const isFailedPayment = inventory.isFailedPaymentStatus(finalPaymentStatus, req.body.status);
 
-    // 1. Mandatory Inventory Validation: Lock rows FOR UPDATE and verify stock
+    // 1. Mandatory Inventory Validation: Lock rows FOR UPDATE and verify/deduct size-wise stock
     // Skip stock deduction only if an order is recorded as Failed payment
     if (!isFailedPayment) {
-      for (const item of items) {
-        const requestedQty = Number(item.qty) || 1;
-        const productId = item.id;
-
-        const [pRows] = await connection.execute(
-          'SELECT id, name, stock FROM products WHERE id = ? FOR UPDATE',
-          [productId]
-        );
-
-        if (pRows.length === 0) {
-          // Fallback for mock/demo products not in the DB
-          continue;
-        }
-
-        const currentStock = pRows[0].stock !== undefined && pRows[0].stock !== null ? Number(pRows[0].stock) : 15;
-        const productName = pRows[0].name || item.name || 'This product';
-
-        if (currentStock <= 0) {
-          await connection.rollback();
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            insufficientStock: true,
-            productId,
-            availableStock: 0,
-            message: `Sorry! "${productName}" is currently out of stock.`,
-          });
-        }
-
-        if (requestedQty > currentStock) {
-          await connection.rollback();
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            insufficientStock: true,
-            productId,
-            availableStock: currentStock,
-            message: `Sorry! Only ${currentStock} unit${currentStock === 1 ? '' : 's'} of "${productName}" available in stock. Please update your cart quantity.`,
-          });
-        }
-
-        // Deduct stock atomically
-        await connection.execute(
-          'UPDATE products SET stock = GREATEST(0, stock - ?) WHERE id = ?',
-          [requestedQty, productId]
-        );
+      const deductResult = await inventory.deductOrderStockInTransaction(connection, items);
+      if (!deductResult.ok) {
+        await connection.rollback();
+        connection.release();
+        return res.status(deductResult.status || 400).json(deductResult.payload);
       }
     }
 
@@ -626,7 +585,9 @@ router.post('/', optionalAuth, async (req, res) => {
     const [created] = await pool.execute('SELECT * FROM orders WHERE id = ?', [orderId]);
     const [allProducts] = await pool.execute('SELECT * FROM products');
 
-    const fmt = productsRoute.formatProduct || ((p) => p);
+    const updatedProducts = productsRoute.formatProductsWithVariants
+      ? await productsRoute.formatProductsWithVariants(allProducts)
+      : allProducts.map(productsRoute.formatProduct || ((p) => p));
     const placedOrder = formatOrder(created[0]);
 
     // Send order notification email ONLY to ADMIN_EMAIL after order is saved successfully
@@ -669,7 +630,7 @@ router.post('/', optionalAuth, async (req, res) => {
       success: true,
       message: 'Order placed successfully!',
       order: placedOrder,
-      updatedProducts: allProducts.map(fmt),
+      updatedProducts,
     });
   } catch (err) {
     await connection.rollback();
@@ -856,7 +817,9 @@ router.post('/:id/cancel', optionalAuth, async (req, res) => {
 
     const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [orderRow.id]);
     const [allProducts] = await pool.execute('SELECT * FROM products');
-    const fmt = productsRoute.formatProduct || ((p) => p);
+    const updatedProducts = productsRoute.formatProductsWithVariants
+      ? await productsRoute.formatProductsWithVariants(allProducts)
+      : allProducts.map(productsRoute.formatProduct || ((p) => p));
 
     return res.status(200).json({
       success: true,
@@ -869,7 +832,7 @@ router.post('/:id/cancel', optionalAuth, async (req, res) => {
         ? `Order cancelled successfully and ${restoreResult.totalUnitsRestored} unit${restoreResult.totalUnitsRestored === 1 ? '' : 's'} restored to inventory.`
         : 'Order cancelled successfully.',
       order: formatOrder(updatedRows[0]),
-      updatedProducts: allProducts.map(fmt),
+      updatedProducts,
     });
   } catch (err) {
     try {
@@ -971,7 +934,9 @@ router.put('/:id/status', adminAuthOrLocal, async (req, res) => {
     const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [orderRow.id]);
 
     const [allProducts] = await pool.execute('SELECT * FROM products');
-    const fmt = productsRoute.formatProduct || ((p) => p);
+    const updatedProducts = productsRoute.formatProductsWithVariants
+      ? await productsRoute.formatProductsWithVariants(allProducts)
+      : allProducts.map(productsRoute.formatProduct || ((p) => p));
     const updatedOrder = formatOrder(rows[0]);
 
     res.json({
@@ -980,7 +945,7 @@ router.put('/:id/status', adminAuthOrLocal, async (req, res) => {
       totalUnitsRestored: restoreResult.totalUnitsRestored,
       restoredItems: restoreResult.restoredItems,
       order: updatedOrder,
-      updatedProducts: allProducts.map(fmt),
+      updatedProducts,
     });
   } catch (err) {
     try {

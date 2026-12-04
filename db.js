@@ -123,6 +123,22 @@ async function initDB() {
       await connection.execute(`ALTER TABLE products ADD COLUMN IF NOT EXISTS gallery_public_ids JSON NULL`);
     } catch (_) {}
 
+    // 3b. Product Variants table (size-wise inventory management)
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS product_variants (
+        id VARCHAR(96) PRIMARY KEY,
+        product_id VARCHAR(64) NOT NULL,
+        size VARCHAR(32) NOT NULL,
+        stock INT NOT NULL DEFAULT 0,
+        sku VARCHAR(96) DEFAULT NULL,
+        is_active BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uniq_product_size (product_id, size),
+        INDEX idx_pv_product (product_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
     // 4. Orders table
     await connection.execute(`
       CREATE TABLE IF NOT EXISTS orders (
