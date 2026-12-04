@@ -82,8 +82,9 @@ router.get('/status', adminAuthOrLocal, async (req, res) => {
   });
 });
 
-// GET /api/shiprocket/orders/:orderId/couriers - Retrieve available courier options for an order (Admin)
+// GET /api/shiprocket/orders/:orderId/couriers - Retrieve live available courier options for an order (Admin)
 router.get('/orders/:orderId/couriers', adminAuthOrLocal, async (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
     if (!shiprocket.isConfigured()) {
       return res.status(400).json({
@@ -110,10 +111,20 @@ router.get('/orders/:orderId/couriers', adminAuthOrLocal, async (req, res) => {
       String(order.paymentMethod || '').toLowerCase().includes('cod') ||
       String(order.paymentMethod || '').toLowerCase().includes('cash');
     const weight = Math.max(0.1, Number(req.query.weight) || 0.5);
+    const length = req.query.length ? Number(req.query.length) : 30;
+    const breadth = req.query.breadth ? Number(req.query.breadth) : 25;
+    const height = req.query.height ? Number(req.query.height) : 5;
 
+    // Prefer order-specific Shiprocket serviceability (?order_id=...) whenever a Shiprocket order exists,
+    // so Shiprocket evaluates the exact pickup pincode, volumetric weight, declared value, and COD/Prepaid mode.
     const svc = await shiprocket.checkServiceability({
+      shiprocketOrderId: order.shiprocketOrderId || undefined,
       deliveryPincode,
       weight,
+      length,
+      breadth,
+      height,
+      declaredValue: order.total || order.subtotal || undefined,
       cod: isCOD ? 1 : 0,
     });
 
@@ -122,6 +133,9 @@ router.get('/orders/:orderId/couriers', adminAuthOrLocal, async (req, res) => {
       orderNumber: order.orderNumber,
       paymentMode: isCOD ? 'COD' : 'Prepaid',
       ...svc,
+      message: svc.serviceable
+        ? undefined
+        : `No serviceable courier was returned by Shiprocket between ${svc.pickupPincode || 'pickup'} and ${deliveryPincode} for this ${isCOD ? 'COD' : 'Prepaid'} shipment.`,
     });
   } catch (err) {
     console.error(`[Shiprocket] Fetch couriers error: ${shiprocketSync.sanitizeLogMessage(err)}`);
@@ -223,9 +237,11 @@ router.post('/orders/:orderId/ship', adminAuthOrLocal, async (req, res) => {
       });
     }
 
-    // 2. Fetch available couriers for this order's PIN code (so admin can choose a courier if AWB not yet assigned)
+    // 2. Fetch live order-specific couriers from Shiprocket using the created order_id
+    // (guarantees exact pickup pincode, volumetric weight, declared value, and COD/Prepaid matching)
     let couriers = [];
     let recommendedCourier = null;
+    let serviceabilityMessage = null;
     if (!awbCode) {
       try {
         const deliveryPincode = String(order.shippingAddress?.pincode || '').replace(/\D/g, '');
@@ -234,12 +250,20 @@ router.post('/orders/:orderId/ship', adminAuthOrLocal, async (req, res) => {
             String(order.paymentMethod || '').toLowerCase().includes('cod') ||
             String(order.paymentMethod || '').toLowerCase().includes('cash');
           const svc = await shiprocket.checkServiceability({
+            shiprocketOrderId: srOrderId || undefined,
             deliveryPincode,
             weight: Number(weight) || 0.5,
+            length: Number(length) || 30,
+            breadth: Number(breadth) || 25,
+            height: Number(height) || 5,
+            declaredValue: order.total || order.subtotal || undefined,
             cod: isCOD ? 1 : 0,
           });
           couriers = svc.couriers || [];
           recommendedCourier = svc.recommendedCourier || null;
+          if (couriers.length === 0) {
+            serviceabilityMessage = `No serviceable courier was returned by Shiprocket between ${svc.pickupPincode || 'pickup'} and ${deliveryPincode} for this ${isCOD ? 'COD' : 'Prepaid'} shipment.`;
+          }
         }
       } catch (svcErr) {
         warnings.push('Shipment created, but courier options could not be preloaded.');
@@ -328,11 +352,14 @@ router.post('/orders/:orderId/ship', adminAuthOrLocal, async (req, res) => {
       success: true,
       message: awbCode
         ? `Shipment created with ${courierName || 'Shiprocket'} (AWB: ${awbCode}).`
-        : 'Shiprocket shipment created. Select a courier below to generate AWB.',
+        : serviceabilityMessage
+          ? `Shiprocket shipment created. ${serviceabilityMessage}`
+          : 'Shiprocket shipment created. Select a courier below to generate AWB.',
       pickupScheduled,
       warnings,
       couriers,
       recommendedCourier,
+      serviceable: couriers.length > 0 || Boolean(awbCode),
       shiprocket: {
         orderId: srOrderId,
         shipmentId: srShipmentId,
@@ -373,8 +400,67 @@ router.post('/orders/:orderId/assign-awb', adminAuthOrLocal, async (req, res) =>
       });
     }
 
-    const { courierId, requestPickup: shouldSchedulePickup = false } = req.body || {};
-    const awbResult = await shiprocket.assignAWB(row.shiprocket_shipment_id, courierId);
+    const { courierId, courier_company_id, requestPickup: shouldSchedulePickup = false } = req.body || {};
+    const requestedCourierId = courierId || courier_company_id ? Number(courierId || courier_company_id) : null;
+    const order = parseOrderRow(row);
+    const deliveryPincode = String(order.shippingAddress?.pincode || '').replace(/\D/g, '');
+    const isCOD =
+      String(order.paymentMethod || '').toLowerCase().includes('cod') ||
+      String(order.paymentMethod || '').toLowerCase().includes('cash');
+
+    // Always refresh live order-specific courier availability from Shiprocket before AWB assignment
+    let latestSvc = null;
+    try {
+      latestSvc = await shiprocket.checkServiceability({
+        shiprocketOrderId: row.shiprocket_order_id || undefined,
+        deliveryPincode,
+        declaredValue: order.total || order.subtotal || undefined,
+        cod: isCOD ? 1 : 0,
+      });
+    } catch (_) {}
+
+    if (latestSvc) {
+      const liveCouriers = latestSvc.couriers || [];
+      if (liveCouriers.length === 0) {
+        return res.status(400).json({
+          success: false,
+          noServiceableCourier: true,
+          couriers: [],
+          recommendedCourier: null,
+          message: `No serviceable courier was returned by Shiprocket between ${latestSvc.pickupPincode || 'pickup'} and ${deliveryPincode || 'delivery'} for this ${isCOD ? 'COD' : 'Prepaid'} shipment.`,
+        });
+      }
+
+      if (
+        requestedCourierId &&
+        !liveCouriers.some((c) => Number(c.courierId) === Number(requestedCourierId))
+      ) {
+        return res.status(400).json({
+          success: false,
+          courierUnavailable: true,
+          couriers: liveCouriers,
+          recommendedCourier: latestSvc.recommendedCourier,
+          message: `Selected courier is not available between ${latestSvc.pickupPincode || 'pickup'} and ${deliveryPincode || 'delivery'} for this shipment. Please select from the ${liveCouriers.length} available courier${liveCouriers.length === 1 ? '' : 's'} below.`,
+        });
+      }
+    }
+
+    const finalCourierId =
+      requestedCourierId || latestSvc?.recommendedCourier?.courierId || undefined;
+
+    let awbResult;
+    try {
+      awbResult = await shiprocket.assignAWB(row.shiprocket_shipment_id, finalCourierId);
+    } catch (assignErr) {
+      // Return latest live couriers alongside the Shiprocket error so admin can immediately pick another courier
+      return res.status(assignErr.statusCode || 400).json({
+        success: false,
+        courierUnavailable: true,
+        couriers: latestSvc?.couriers || [],
+        recommendedCourier: latestSvc?.recommendedCourier || null,
+        message: assignErr.message || 'Selected courier could not be assigned. Please select another available courier.',
+      });
+    }
 
     let pickupScheduled = false;
     let pickupMessage = null;
@@ -388,7 +474,6 @@ router.post('/orders/:orderId/assign-awb', adminAuthOrLocal, async (req, res) =>
       }
     }
 
-    const order = parseOrderRow(row);
     const history = Array.isArray(order.statusHistory) ? [...order.statusHistory] : [];
     history.push({
       status: 'Shipped',

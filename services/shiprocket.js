@@ -180,36 +180,69 @@ async function resolvePickupLocation(requestedName) {
 }
 
 /**
- * Check courier serviceability & estimated delivery days for a destination PIN code
+ * Check courier serviceability & estimated delivery days.
+ * When `shiprocketOrderId` is provided, uses Shiprocket's order-specific serviceability
+ * (`?order_id=...`) so Shiprocket evaluates the exact registered pickup location/pincode,
+ * volumetric weight (L×B×H), declared value, and Prepaid/COD mode stored on the shipment.
+ * Otherwise passes full pickup/delivery pincode, weight, dimensions, declared value, and COD flag.
  */
-async function checkServiceability({ deliveryPincode, pickupPincode, weight = 0.5, cod = 0 }) {
-  const cfg = getConfig();
-  let pickup = String(pickupPincode || cfg.pickupPincode || '').replace(/\D/g, '');
+async function checkServiceability({
+  shiprocketOrderId,
+  deliveryPincode,
+  pickupPincode,
+  weight = 0.5,
+  length,
+  breadth,
+  height,
+  declaredValue,
+  cod = 0,
+}) {
+  // Always verify active registered pickup location & pincode from Shiprocket account
+  const resolvedPickup = await resolvePickupLocation();
+  let pickup = String(resolvedPickup.pincode || pickupPincode || '').replace(/\D/g, '');
   if (pickup.length !== 6) {
-    const resolved = await resolvePickupLocation();
-    pickup = String(resolved.pincode || '682001').replace(/\D/g, '');
+    const cfg = getConfig();
+    pickup = String(cfg.pickupPincode || '').replace(/\D/g, '');
   }
   const delivery = String(deliveryPincode || '').replace(/\D/g, '');
 
-  if (delivery.length !== 6) {
-    const err = new Error('Please provide a valid 6-digit delivery PIN code.');
-    err.statusCode = 400;
-    throw err;
+  const params = new URLSearchParams();
+  if (shiprocketOrderId) {
+    params.set('order_id', String(shiprocketOrderId).trim());
+  } else {
+    if (pickup.length !== 6) {
+      const err = new Error('Registered Shiprocket pickup PIN code is missing or invalid.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (delivery.length !== 6) {
+      const err = new Error('Please provide a valid 6-digit delivery PIN code.');
+      err.statusCode = 400;
+      throw err;
+    }
+    params.set('pickup_postcode', pickup);
+    params.set('delivery_postcode', delivery);
+    params.set('weight', String(Math.max(0.1, Number(weight) || 0.5)));
+    params.set('cod', cod ? '1' : '0');
+    if (length && Number(length) > 0) params.set('length', String(Number(length)));
+    if (breadth && Number(breadth) > 0) params.set('breadth', String(Number(breadth)));
+    if (height && Number(height) > 0) params.set('height', String(Number(height)));
+    if (declaredValue && Number(declaredValue) > 0) {
+      params.set('declared_value', String(Math.round(Number(declaredValue))));
+    }
   }
 
-  const params = new URLSearchParams({
-    pickup_postcode: pickup,
-    delivery_postcode: delivery,
-    weight: String(Math.max(0.1, Number(weight) || 0.5)),
-    cod: cod ? '1' : '0',
-  });
-
   const data = await shiprocketRequest(`/courier/serviceability/?${params.toString()}`);
-  const couriers = data?.data?.available_courier_companies || [];
+  const rawCouriers = Array.isArray(data?.data?.available_courier_companies)
+    ? data.data.available_courier_companies
+    : [];
+
+  // Keep only non-blocked, actually available couriers returned by Shiprocket
+  const couriers = rawCouriers.filter((c) => c && c.courier_company_id && Number(c.blocked || 0) === 0);
 
   const recommendedId = data?.data?.recommended_courier_company_id;
   const recommended =
-    couriers.find((c) => c.courier_company_id === recommendedId) ||
+    couriers.find((c) => Number(c.courier_company_id) === Number(recommendedId)) ||
     [...couriers].sort((a, b) => Number(a.rate || 9999) - Number(b.rate || 9999))[0] ||
     null;
 
@@ -221,12 +254,14 @@ async function checkServiceability({ deliveryPincode, pickupPincode, weight = 0.
 
   return {
     serviceable: couriers.length > 0,
-    pickupPincode: pickup,
-    deliveryPincode: delivery,
+    pickupLocation: resolvedPickup.pickupLocation || null,
+    pickupPincode: pickup || null,
+    deliveryPincode: delivery || null,
     couriersCount: couriers.length,
     recommendedCourier: recommended
       ? {
-          courierId: recommended.courier_company_id,
+          courierId: Number(recommended.courier_company_id),
+          courier_company_id: Number(recommended.courier_company_id),
           courierName: recommended.courier_name,
           rate: Number(recommended.rate || 0),
           etd: recommended.etd || null,
@@ -234,15 +269,16 @@ async function checkServiceability({ deliveryPincode, pickupPincode, weight = 0.
           codAvailable: Boolean(recommended.cod),
         }
       : null,
-    couriers: sortedCouriers.slice(0, 15).map((c) => ({
-      courierId: c.courier_company_id,
+    couriers: sortedCouriers.map((c) => ({
+      courierId: Number(c.courier_company_id),
+      courier_company_id: Number(c.courier_company_id),
       courierName: c.courier_name,
       rate: Number(c.rate || 0),
       etd: c.etd || null,
       estimatedDeliveryDays: c.estimated_delivery_days || null,
       rating: c.rating || null,
       codAvailable: Boolean(c.cod),
-      recommended: Boolean(recommended && c.courier_company_id === recommended.courier_company_id),
+      recommended: Boolean(recommended && Number(c.courier_company_id) === Number(recommended.courier_company_id)),
     })),
   };
 }
